@@ -1,0 +1,9 @@
+{
+  "name": "hidelists",
+  "version": "1.0.0",
+  "private": true,
+  "description": "Public lists of onchain messages to hide. Each site chooses its lists and its own rules; nothing onchain changes.",
+  "scripts": {
+    "test": "node --test test/"
+  }
+}

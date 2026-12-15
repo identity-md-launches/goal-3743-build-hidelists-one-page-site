@@ -1,7 +1,7 @@
 # hidelists
 
 Public lists of onchain messages to hide. Each site picks its own lists and its own rules, and nothing changes onchain.
-The site is one page, one script and one list format, served from `site/` at https://hidelists.imd.site.
+The site is one page, one script and one list format in `site/`. Its intended address is https://hidelists.imd.site; this repository does not confirm that it is hosted there.
 
 ## Files
 
@@ -11,8 +11,12 @@ The site is one page, one script and one list format, served from `site/` at htt
 | `site/index.html` | One page of documentation. Its read-only example is the Sidenotes contract's own thread, filtered by the example list. |
 | `site/lists/example.json` | The example list, in format 1. |
 | `site/policy/general.txt` | The example list's policy, as plain text. |
-| `test/hidelists.test.mjs` | Tests for the script. They run with no network: `fetch` is stubbed and they use a tiny DOM that refuses `innerHTML`. |
-| `test/index.js` | Entry for `node --test test/`. It loads `hidelists.test.mjs`. |
+| `test/index.js` | Entry for `node --test test/`. It imports every `test/*.test.mjs` once, in name order: the four suites below. |
+| `test/hidelists.test.mjs` | Script tests: settings, `check`, `line`. `fetch` is stubbed; a tiny DOM refuses `innerHTML`. |
+| `test/list.test.mjs` | Checks `site/lists/example.json` and the policy text against format 1. |
+| `test/page.test.mjs` | Checks `site/index.html`: five sections in order, settings, the read-only example. |
+| `test/wrap.test.mjs` | Runs `site/hidelists.js` with the real Sidenotes 1.1 script, pinned in `test/fixtures/sidenotes-1.1.js.txt`, against simulated RPC responses. |
+| `test/fixtures/sidenotes-1.1.js.txt` | The pinned copy of sidenotes.js 1.1 (`.txt` so no runner takes it for a test). |
 | `package.json` | It has no dependencies, only `npm test` (`node --test test/`). |
 
 ## Add it to a page
@@ -107,6 +111,12 @@ Under sidenotes.js, the script builds a note's ref from the note's `id` as given
 
 The example list's policy is in `site/policy/general.txt`.
 
+### The example list
+
+`site/lists/example.json` is a release snapshot of the Sidenotes contract's own thread at Ethereum block 26633040 (`checked`); `made` is that block's UTC time, 2026-12-15T03:34:47Z. Its one entry is the single ref selected by the rule: the newest kind 0 note in that thread starting with "test note for hidelists", reason `spam`. Its `run` is the review job `0028e655-59ba-4a4a-a3e8-84d6bbc94ee5` and its `schedule` is `null`.
+
+The read-only example on the page does not use sidenotes.js or its composer: an inline script walks the thread's live events from a public RPC, drops kind 0 notes their own author removed with a kind 2 note, then filters the rest with the example list. Notes after block 26633040 show as waiting only under holder rules; under the default `all` they show. Counts on the live page can therefore change.
+
 ## How to report
 
 To report a note, post a sidenote of kind 3 whose parent is the note being reported. Whoever runs a list reads these reports. The script itself does not act on them.
@@ -124,7 +134,7 @@ If the list has a `schedule`, pages show its runs left and link to `explorer.imd
 ## Test and serve
 
 ```sh
-npm test                         # node --test test/, no network
+npm test                         # node --test test/: 4 suites, offline, simulated responses
 python3 -m http.server -d site 8080   # then open http://localhost:8080/
 ```
 
@@ -132,7 +142,8 @@ You can use any static server for `site/`.
 
 ## Left out or limited
 
-- The example list has no schedule, so "runs left" only shows for a list that has one.
+- The example list has no schedule and there is no live schedule, so no "runs left" link is shown. The script draws runs-left links only inside a sidenotes.js thread it wraps through the undocumented `element.__sidenotes`; the standalone example on this page does not load sidenotes.js, so it never shows them.
+- Public RPCs can be unavailable; the example then says it could not read the thread.
 - sidenotes.js documents no hook, so the script reaches its threads through `element.__sidenotes`. When that is missing, a plain line says so.
 - A list hosted on another site must allow cross-origin reads (CORS). If it doesn't, it is skipped and named in the counts line.
 - Holders are only read on Ethereum mainnet, at `latest`, from two public RPCs. An RPC failure counts as "not a holder". If `decimals()` fails, 0 decimals is assumed.

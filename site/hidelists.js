@@ -218,7 +218,12 @@
       // Only notes check() shows are drawn; likes and the author's own hides pass through.
       this.notes = all.filter(function (n) { return n.kind !== 0 || (answers[n.id] && answers[n.id].action === "show"); });
       try { orig.apply(this, arguments); } finally { this.notes = all; }
-      var shown = all.filter(function (n) { return n.kind === 0 && answers[n.id]; }).map(function (n) { return answers[n.id]; });
+      // Count only what the lists keep from view: a note its own author hid (kind 2 from the same
+      // author, as sidenotes.js reads it) is not drawn either way and is not counted.
+      var byId = {}, authorHid = {};
+      all.forEach(function (n) { byId[n.id] = n; });
+      all.forEach(function (n) { if (n.kind === 2 && byId[n.parent] && byId[n.parent].author === n.author) authorHid[n.parent] = 1; });
+      var shown = all.filter(function (n) { return n.kind === 0 && answers[n.id] && !authorHid[n.id]; }).map(function (n) { return answers[n.id]; });
       var waiting = Object.keys(pending).length;
       counts.textContent = line(shown) || (waiting ? "Checking " + waiting + (waiting === 1 ? " note" : " notes") + " against the lists." : "");
       if (!box.parentNode || box.parentNode !== root) root.insertBefore(box, this.paging && this.paging.parentNode === root ? this.paging : null);

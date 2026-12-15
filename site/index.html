@@ -107,6 +107,8 @@ async function rpc(method, params) {
       });
       if (response.ok) {
         const reply = await response.json();
+        // Every block linked by last or prevBlock must contain a matching event.
+        if (method === "eth_getLogs" && (!Array.isArray(reply.result) || !reply.result.length)) continue;
         if (reply.result != null) return reply.result;
       }
     } catch { /* Try the other public RPC. */ }

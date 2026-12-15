@@ -48,27 +48,45 @@ function makeDoc(scriptAttrs) {
 }
 
 // ---- fetch stub: lists by URL, eth_call by data, schedules ----
-function makeFetch({ files = {}, balances = {}, decimals = {}, runs = {} }) {
-  const calls = [];
+// decimals[token]: a number, "down" (HTTP 503 on both RPCs), "malformed" (result "0x") or absent
+// (execution reverted). erc165[token]: true/false answer to supportsInterface(0x80ac58cd), absent
+// reverts. down: { balance: true } makes every balanceOf a 503 on both RPCs; rpc1Down: first RPC 503.
+function makeFetch({ files = {}, balances = {}, decimals = {}, erc165 = {}, runs = {}, down = {}, rpc1Down = false, schedule }) {
+  const calls = [], rpcData = [];
   const fetch = async (url, opts = {}) => {
     calls.push(url);
     const json = (body, status = 200) => ({ ok: status < 400, status, json: async () => (typeof body === "string" ? JSON.parse(body) : body) });
     if (url in files) return files[url] === 404 ? json({}, 404) : json(files[url]);
     if (url.startsWith("https://api.imd.fun/schedules/")) {
       const id = url.split("/").pop();
+      if (schedule) return json(schedule(id));
       return id in runs ? json({ id, runs: { remaining: runs[id] } }) : json({}, 404);
     }
     if (url === "https://ethereum-rpc.publicnode.com" || url === "https://eth.drpc.org") {
       const { params } = JSON.parse(opts.body);
       const { to, data } = params[0];
-      if (data === "0x313ce567") return to in decimals ? json({ result: "0x" + decimals[to].toString(16).padStart(64, "0") }) : json({ error: { message: "revert" } });
+      rpcData.push(data.slice(0, 10));
+      if (rpc1Down && url === "https://ethereum-rpc.publicnode.com") return json({}, 503);
+      const word = (v) => "0x" + BigInt(v).toString(16).padStart(64, "0");
+      if (data === "0x313ce567") {
+        const d = decimals[to];
+        if (d === "down") return json({}, 503);
+        if (d === "malformed") return json({ result: "0x" });
+        return d === undefined ? json({ error: { message: "execution reverted" } }) : json({ result: word(d) });
+      }
+      if (data.startsWith("0x01ffc9a7")) {
+        assert.equal(data, "0x01ffc9a7" + "80ac58cd" + "0".repeat(56));
+        return to in erc165 ? json({ result: word(erc165[to] ? 1 : 0) }) : json({ error: { message: "execution reverted" } });
+      }
+      assert.ok(data.startsWith("0x70a08231"));
+      if (down.balance) return json({}, 503);
       const who = "0x" + data.slice(-40);
       const bal = (balances[to] || {})[who] || 0n;
       return json({ result: "0x" + bal.toString(16).padStart(64, "0") });
     }
     throw new Error("unexpected fetch " + url);
   };
-  return { fetch, calls };
+  return { fetch, calls, rpcData };
 }
 function load(scriptAttrs, net) {
   const doc = makeDoc(scriptAttrs);
@@ -77,7 +95,7 @@ function load(scriptAttrs, net) {
   ctx.globalThis = ctx;
   vm.createContext(ctx);
   vm.runInContext(SRC, ctx);
-  return { hl: ctx.hidelists, doc, ctx, calls: stub.calls };
+  return { hl: ctx.hidelists, doc, ctx, calls: stub.calls, rpcData: stub.rpcData };
 }
 const plain = (o) => JSON.parse(JSON.stringify(o));
 const tick = (ms = 20) => new Promise((r) => setTimeout(r, ms));
@@ -124,15 +142,15 @@ test("data-show holders-first: holders at once, others after review, a list's hi
   assert.deepEqual(plain(await hl.check(noteRef(7), HOLDER, 1)), { action: "hide", reason: "spam" });
 });
 
-test("data-show holders-only: only holders; no minimum means any balance; decimals 0 when it fails", async () => {
+test("data-show holders-only: only holders; no minimum means any balance; an ERC-165 NFT counts whole items", async () => {
   const NFT = "0x" + "1".repeat(40);
-  const net = { files: { "/a.json": LIST }, balances: { [NFT]: { [HOLDER]: 1n } } };
+  const net = { files: { "/a.json": LIST }, balances: { [NFT]: { [HOLDER]: 1n } }, erc165: { [NFT]: true } };
   const { hl } = load({ "data-lists": "/a.json", "data-show": "holders-only", "data-tokens": `${TOKEN}:1, ${NFT}` }, net);
   assert.equal((await hl.check(noteRef(1), HOLDER, 1)).action, "show");
   assert.deepEqual(plain(await hl.check(noteRef(1), OTHER, 1)), { action: "hide", reason: "not a holder" });
   assert.deepEqual(plain(await hl.check(noteRef(8), HOLDER, 1)), { action: "hide", reason: "scam" });
-  const { hl: h2 } = load({ "data-show": "holders-only", "data-tokens": NFT + ":1" }, { balances: { [NFT]: { [HOLDER]: 1n } } });
-  assert.equal((await h2.check(noteRef(1), HOLDER, 1)).action, "show"); // decimals reverts -> 0, 1 >= 1
+  const { hl: h2 } = load({ "data-show": "holders-only", "data-tokens": NFT + ":1" }, { balances: { [NFT]: { [HOLDER]: 1n } }, erc165: { [NFT]: true } });
+  assert.equal((await h2.check(noteRef(1), HOLDER, 1)).action, "show"); // decimals reverts, ERC-165 says ERC-721 -> 0, 1 >= 1
   const { hl: h3 } = load({ "data-show": "nonsense" }, {});
   assert.equal(h3.settings.show, "all");
 });
@@ -226,4 +244,112 @@ test("no way in: thread without __sidenotes.render is left alone and one plain l
   await tick(20);
   assert.equal(root.childNodes.length, 0);
   assert.equal(root.nextSibling.textContent, "hidelists: sidenotes.js gives no way in here, so this thread is not filtered.");
+});
+
+// ---- holders: thresholds, decimals and failures ----
+const ONE = 10n ** 18n;
+const T18 = TOKEN, T0 = "0x" + "2".repeat(40), NFT721 = "0x" + "3".repeat(40), NOID = "0x" + "4".repeat(40);
+const holderNet = (extra = {}) => ({
+  files: { "/a.json": LIST },
+  balances: { [T18]: { [HOLDER]: ONE - 1n, [OTHER]: ONE } },
+  decimals: { [T18]: 18 },
+  ...extra,
+});
+const who = (h, author, block = 5000) => h.check(noteRef(1), author, block).then(plain);
+const NOT = { action: "hide", reason: "not a holder" }, WAIT = { action: "hide", reason: "waiting for review" }, SHOW = { action: "show", reason: "" };
+
+test("holders-only, minimum 1, 18 decimals: 10^18 - 1 base units is not a holder, exactly 10^18 is", async () => {
+  const { hl } = load({ "data-lists": "/a.json", "data-show": "holders-only", "data-tokens": T18 + ":1" }, holderNet());
+  assert.deepEqual(await who(hl, HOLDER), NOT);
+  assert.deepEqual(await who(hl, OTHER), SHOW);
+});
+
+test("decimals unavailable on both RPCs, or malformed, or reverting without ERC-721: never read as 0 decimals", async () => {
+  for (const d of ["down", "malformed", undefined]) {
+    for (const mode of ["holders-only", "holders-first"]) {
+      const net = holderNet({ decimals: d === undefined ? {} : { [T18]: d }, erc165: { [T18]: false } });
+      const { hl, rpcData } = load({ "data-lists": "/a.json", "data-show": mode, "data-tokens": T18 + ":1" }, net);
+      const r = await who(hl, HOLDER);
+      assert.deepEqual(r, mode === "holders-only" ? NOT : WAIT, `decimals ${d} ${mode}`);
+      // unknown scale: even a large balance does not meet an explicit minimum
+      assert.deepEqual(await who(hl, OTHER), mode === "holders-only" ? NOT : WAIT);
+      assert.ok(rpcData.includes("0x313ce567"));
+      // reviewed notes still show under holders-first
+      if (mode === "holders-first") assert.deepEqual(await who(hl, HOLDER, 100), SHOW);
+    }
+  }
+});
+
+test("true zero decimals are honoured", async () => {
+  const net = { balances: { [T0]: { [HOLDER]: 1n, [OTHER]: 0n } }, decimals: { [T0]: 0 } };
+  const { hl } = load({ "data-show": "holders-only", "data-tokens": T0 + ":1" }, net);
+  assert.deepEqual(await who(hl, HOLDER), SHOW);
+  assert.deepEqual(await who(hl, OTHER), NOT);
+  const { hl: h2 } = load({ "data-show": "holders-only", "data-tokens": T0 + ":2" }, net);
+  assert.deepEqual(await who(h2, HOLDER), NOT);
+});
+
+test("NFT minima: kept with ERC-165 ERC-721 identification, refused without it", async () => {
+  const bal = { [NFT721]: { [HOLDER]: 1n, [OTHER]: 2n }, [NOID]: { [HOLDER]: 1n, [OTHER]: 2n } };
+  const { hl } = load({ "data-show": "holders-only", "data-tokens": NFT721 + ":2" }, { balances: bal, erc165: { [NFT721]: true } });
+  assert.deepEqual(await who(hl, HOLDER), NOT);
+  assert.deepEqual(await who(hl, OTHER), SHOW);
+  const { hl: h2 } = load({ "data-show": "holders-only", "data-tokens": NOID + ":1" }, { balances: bal }); // no decimals, no ERC-165
+  assert.deepEqual(await who(h2, OTHER), NOT);
+  const { hl: h3 } = load({ "data-show": "holders-first", "data-tokens": NFT721 + ":1" }, { balances: bal, erc165: { [NFT721]: true } });
+  assert.deepEqual(await who(h3, HOLDER), SHOW);
+});
+
+test("no minimum: any positive balance is enough and decimals is never asked, even when it would fail", async () => {
+  for (const mode of ["holders-only", "holders-first"]) {
+    const net = holderNet({ decimals: { [T18]: "down" }, balances: { [T18]: { [HOLDER]: 1n } } });
+    const { hl, rpcData } = load({ "data-show": mode, "data-tokens": T18 }, net);
+    assert.deepEqual(await who(hl, HOLDER), SHOW);
+    assert.deepEqual(await who(hl, OTHER), mode === "holders-only" ? NOT : WAIT); // zero balance
+    assert.ok(!rpcData.includes("0x313ce567") && !rpcData.includes("0x01ffc9a7"));
+  }
+});
+
+test("provider failure: balanceOf down on both RPCs is not a holder; first RPC down falls back to the second", async () => {
+  const { hl } = load({ "data-show": "holders-only", "data-tokens": T18 + ":1" }, holderNet({ down: { balance: true } }));
+  assert.deepEqual(await who(hl, OTHER), NOT);
+  const { hl: h2, calls } = load({ "data-show": "holders-only", "data-tokens": T18 + ":1" }, holderNet({ rpc1Down: true }));
+  assert.deepEqual(await who(h2, OTHER), SHOW);
+  assert.deepEqual(await who(h2, HOLDER), NOT);
+  assert.ok(calls.includes("https://eth.drpc.org"));
+});
+
+test("list precedence: a list's hide wins over a holder in both holder modes", async () => {
+  for (const mode of ["holders-only", "holders-first"]) {
+    const { hl } = load({ "data-lists": "/a.json", "data-show": mode, "data-tokens": T18 + ":1" }, holderNet());
+    assert.deepEqual(plain(await hl.check(noteRef(8), OTHER, 1)), { action: "hide", reason: "scam" });
+    assert.deepEqual(await who(hl, OTHER), SHOW);
+  }
+});
+
+// ---- runs left: only a whole number >= 0 is a count ----
+async function runsLink(body) {
+  const doc = makeDoc({ "data-lists": "/a.json" });
+  const { root } = fakeSidenotes(doc, []);
+  const stub = makeFetch({ files: { "/a.json": { ...LIST, name: "<b>Mods</b>", schedule: SCHED } }, schedule: () => body });
+  const ctx = { fetch: stub.fetch, document: doc, setTimeout, BigInt, Promise, console };
+  ctx.globalThis = ctx; vm.createContext(ctx); vm.runInContext(SRC, ctx);
+  await tick(30);
+  const box = root.childNodes.find((n) => n.className === "hl-line");
+  const as = box.all().filter((n) => n.tagName === "a");
+  assert.equal(as.length, 1);
+  assert.equal(as[0].href, "https://explorer.imd.fun/heartbeats/" + SCHED);
+  assert.equal(as[0].childNodes.length, 0, "plain text only");
+  assert.ok(!doc.body.all().some((n) => n.tagName === "b"));
+  return as[0].textContent;
+}
+test("scheduled list: missing, null or invalid runs.remaining shows unknown", async () => {
+  const bodies = [{}, { runs: null }, { runs: {} }, { runs: { remaining: null } }, { runs: { remaining: "5" } }, { runs: { remaining: -1 } },
+    { runs: { remaining: 2.5 } }, { runs: { remaining: true } }, { runs: { remaining: "" } }, { runs: { remaining: 1e300 } }, null, "7"];
+  for (const b of bodies) assert.equal(await runsLink(b), "<b>Mods</b>: runs left unknown", JSON.stringify(b));
+});
+test("scheduled list: 0, 1 and larger counts keep their labels", async () => {
+  assert.equal(await runsLink({ runs: { remaining: 0 } }), "<b>Mods</b>: 0 runs left");
+  assert.equal(await runsLink({ runs: { remaining: 1 } }), "<b>Mods</b>: 1 run left");
+  assert.equal(await runsLink({ runs: { remaining: 250 } }), "<b>Mods</b>: 250 runs left");
 });

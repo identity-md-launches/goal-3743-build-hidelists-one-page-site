@@ -1,7 +1,7 @@
 # hidelists
 
 Public lists of onchain messages to hide. Each site picks its own lists and its own rules, and nothing changes onchain.
-The site is one page, one script and one list format in `site/`. Its intended address is https://hidelists.imd.site; this repository does not confirm that it is hosted there.
+The site is one page, one script and one list format in `site/`. Its intended address is https://hidelists.imd.site, but it is not served there: the site job delivered this repository with no assigned URL, and https://hidelists.imd.site returned 404 at review. Serving `site/` (with CORS on the list files for other sites) is a separate step that has not been done. An earlier website export of this site is a copy: it does not inherit changes made here.
 
 ## Files
 
@@ -21,15 +21,18 @@ The site is one page, one script and one list format in `site/`. Its intended ad
 
 ## Add it to a page
 
+Load hidelists.js **before** sidenotes.js, both with `defer` (or both without), so that it is in place before any thread is drawn:
+
 ```html
 <script src="hidelists.js"
         data-lists="/lists/example.json"
         data-tokens="0xD34a99Bc0f67aE1bbd63C660e6d0b0dd03E263B7:1"
         data-show="holders-first" defer></script>
+<script src="https://sidenotes.imd.site/sidenotes.js" defer></script>
 ```
 
 - `data-lists` is a comma-separated list of list URLs. A message is hidden if any list hides it. It counts as reviewed once any list has a source on its chain (and on its contract, if that is known) whose `checked` is at or past its block. A list that can't be fetched, isn't JSON, or isn't `hidelists: 1` is skipped, and its URL is named in the counts line.
-- `data-tokens` is optional. It takes ERC-20 or NFT contracts on Ethereum whose holders count, each with an optional minimum in whole tokens: `"0xabc…:1, 0xdef…"`. With no minimum, any balance above 0 counts. An entry that doesn't parse is ignored. Holding any one listed token is enough.
+- `data-tokens` is optional. It takes ERC-20 or NFT contracts on Ethereum whose holders count, each with an optional minimum in whole tokens: `"0xabc…:1, 0xdef…"`. With no minimum (or `:0`), any balance above 0 counts and `decimals()` is not asked. With a minimum, the balance must be at least minimum × 10^decimals: `decimals()` is read (a true `0` is honoured); if it reverts, the contract counts as an NFT (0 decimals) only when ERC-165 `supportsInterface(0x80ac58cd)` answers true (ERC-721). If decimals cannot be read (both RPCs fail, a malformed or out-of-range answer, or a revert without ERC-721), the minimum is not met. An entry that doesn't parse is ignored. Holding any one listed token is enough.
 - `data-show="all"` is the default: everything is shown until a list hides it. Any unknown value also means `all`.
 - `data-show="holders-first"` shows holders at once and shows others after review.
 - `data-show="holders-only"` shows only holders.
@@ -42,18 +45,25 @@ The site is one page, one script and one list format in `site/`. Its intended ad
 
 For each `[data-sidenotes]` element whose `element.__sidenotes` has a `notes` array and a `render` function, the script wraps `render`:
 
-- Only notes of kind 0 that `check` shows are drawn. Other kinds pass through unchecked.
-- The counts line is written into the thread as a `p` inside a `div.hl-line`.
-- Each list that has a schedule gets a link: "<list name>: N runs left", pointing to `https://explorer.imd.fun/heartbeats/<schedule id>`.
+- Only notes of kind 0 that `check` has answered "show" are drawn. A note whose answer is still pending (lists or holder reads not back yet) is not drawn. Other kinds (likes, hides, reports) pass through unchecked, so likes, the author's own removals, replies, paging ("Show older notes") and sidenotes.js's own events and composer work as before.
+- A note its own author removed (a kind 2 from the same author) is neither checked nor counted, in the "Checking N notes" line or in the settled counts.
+- The counts line is written into the thread as a `p` inside a `div.hl-line`, just before the paging.
+- Each list that has a schedule gets a link: "<list name>: N runs left" ("1 run left", "0 runs left"), or "runs left unknown" when the status cannot be read or `runs.remaining` is missing, null or not a whole number ≥ 0. It points to `https://explorer.imd.fun/heartbeats/<schedule id>`.
 
-The script retries for about 5 s. If an element still has no `__sidenotes`, or has one without `notes`/`render`, the thread is left alone and one plain line follows it: "hidelists: sidenotes.js gives no way in here, so this thread is not filtered."
+When it is attached:
+
+- **Threads already set up** when hidelists.js runs are wrapped at once, synchronously, while the script runs: there is no timer gap.
+- **hidelists.js first:** it watches the assignment of `window.Sidenotes`, which sidenotes.js 1.1 makes just before it sets up every thread in the same synchronous run, and puts a setter on each `[data-sidenotes]` element's `__sidenotes`. The thread is wrapped the moment sidenotes.js assigns it, after its constructor's empty first draw and before its first read of notes can be drawn. A later `Sidenotes.init()` is hooked the same way.
+- **Masking:** an element found before it has a thread is hidden (`element.hidden = true`) while hidelists waits; its earlier `hidden` value is kept and put back as soon as it is wrapped.
+- **Bounded wait:** hidelists checks again every 250 ms, 20 times (about 5 s). If an element still has no `__sidenotes`, or has one without `notes`/`render`, its earlier visibility is restored, the thread is left alone, and one plain line follows it: "hidelists: sidenotes.js gives no way in here, so this thread is not filtered."
+- **Unavoidable limit:** if sidenotes.js has already drawn notes before hidelists.js runs (for example hidelists.js loaded later, `async`, or injected after the page), those notes were visible until hidelists.js executes; it then redraws the thread filtered at once. Only loading hidelists.js first avoids that.
 
 ### What it calls
 
 The script only calls:
 
 - the list URLs;
-- two public Ethereum RPCs (`ethereum-rpc.publicnode.com`, then `eth.drpc.org`), and only for `balanceOf`/`decimals` when `data-tokens` is set and `data-show` is not `all`;
+- two public Ethereum RPCs (`ethereum-rpc.publicnode.com`, then `eth.drpc.org`), and only for `balanceOf`, `decimals` and ERC-165 `supportsInterface` (`eth_call`) when `data-tokens` is set and `data-show` is not `all`;
 - `https://api.imd.fun/schedules/<id>`, for a list whose schedule is a UUID.
 
 It has no analytics, no wallet, no transaction and shows no balance. List and note text is set as text, never as HTML.
@@ -134,7 +144,7 @@ If the list has a `schedule`, pages show its runs left and link to `explorer.imd
 ## Test and serve
 
 ```sh
-npm test                         # node --test test/: 4 suites, offline, simulated responses
+npm test                         # node --test test/: 4 suites, offline, simulated responses only
 python3 -m http.server -d site 8080   # then open http://localhost:8080/
 ```
 
@@ -146,7 +156,9 @@ You can use any static server for `site/`.
 - Public RPCs can be unavailable; the example then says it could not read the thread.
 - sidenotes.js documents no hook, so the script reaches its threads through `element.__sidenotes`. When that is missing, a plain line says so.
 - A list hosted on another site must allow cross-origin reads (CORS). If it doesn't, it is skipped and named in the counts line.
-- Holders are only read on Ethereum mainnet, at `latest`, from two public RPCs. An RPC failure counts as "not a holder". If `decimals()` fails, 0 decimals is assumed.
+- Holders are only read on Ethereum mainnet, at `latest`, from two public RPCs. An RPC failure counts as "not a holder". 0 decimals is never assumed from a failure: with a minimum, a token whose `decimals()` cannot be read and that is not identified as ERC-721 by ERC-165 has no holders. ERC-1155 balances are not read.
+- The tests use simulated RPC, list and schedule responses (a fake DOM and the pinned sidenotes.js 1.1); they do not read the live chain or a live page. A real browser's script timing can differ from the simulation.
+- The flash protection relies on sidenotes.js 1.1 internals (`window.Sidenotes` assigned before `init()`, `element.__sidenotes = new Thread(...)`, the constructor drawing no notes). Another version may need a new check; the masking and the "no way in" line are the fallback.
 - A tx ref's review is matched by chain only, unless `check` is given the contract as its fourth argument.
 - A ref the script cannot parse, or a block that is not a number, is never reviewed. Under `holders-first` it waits for review.
 - Nothing reveals a hidden message. Only counts are shown.

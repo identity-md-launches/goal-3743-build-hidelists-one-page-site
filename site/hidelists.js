@@ -2,11 +2,14 @@
  * Public lists of onchain messages to hide. Each site chooses its lists and its own rules;
  * nothing onchain changes. Add it with:
  *   <script src="hidelists.js" data-lists="/lists/example.json" defer></script>
+ * placed before sidenotes.js, so every thread is wrapped before its first notes are drawn.
  * Settings (attributes on this script tag):
  *   data-lists   list URLs, comma separated. Hidden if any list hides it; reviewed once any list
  *                has checked past its block.
  *   data-tokens  optional ERC-20 or NFT contracts on Ethereum whose holders count, each with an
  *                optional minimum in whole tokens: "0xabc...:1, 0xdef..." (none: any balance).
+ *                Decimals are never assumed 0 on failure; 0 only if decimals() says so or ERC-165
+ *                identifies an ERC-721.
  *   data-show    "all" (default): everything until a list hides it. "holders-first": holders at
  *                once, others after review. "holders-only": only holders. A list's hide wins always.
  * API: hidelists.check(ref, author, block[, contract]) -> Promise<{action: "show"|"hide", reason}>
@@ -114,19 +117,31 @@
     }
     return attempt();
   }
-  function uint(hex) { hex = str(hex); if (!/^0x[0-9a-f]+$/i.test(hex)) throw new Error("bad result"); return BigInt(hex.slice(0, 66)); }
+  // One ABI word: exactly 32 bytes of hex. Anything else ("0x", short, long, not hex) is malformed.
+  function uint(hex) { hex = str(hex); if (!/^0x[0-9a-f]{64}$/i.test(hex)) throw new Error("bad result"); return BigInt(hex); }
   var decimalsCache = {}, holderCache = {};
+  // decimals() of an ERC-20, or 0 for a contract positively identified as ERC-721 by ERC-165.
+  // A transport failure or malformed result is never read as 0 decimals: the scale stays unknown,
+  // the promise rejects and the minimum is not met (fail closed). Unknown is not cached.
+  var ERC165 = "0x01ffc9a7", ERC721_ID = "80ac58cd";
   function decimals(token) {
     if (!decimalsCache[token]) decimalsCache[token] = rpc("eth_call", [{ to: token, data: "0x313ce567" }, "latest"])
-      .then(function (r) { var d = uint(r); return d > BigInt(255) ? BigInt(0) : d; }, function () { return BigInt(0); })
-      .catch(function () { return BigInt(0); });
+      .then(function (r) { var d = uint(r); if (d > BigInt(255)) throw new Error("bad decimals"); return d; })
+      .catch(function () {
+        return rpc("eth_call", [{ to: token, data: ERC165 + ERC721_ID.padEnd(64, "0") }, "latest"]).then(function (r) {
+          if (uint(r) === BigInt(1)) return BigInt(0);
+          throw new Error("decimals unknown");
+        });
+      })
+      .catch(function (e) { delete decimalsCache[token]; throw e; });
     return decimalsCache[token];
   }
   function holds(token, author) {
     var data = "0x70a08231" + author.slice(2).padStart(64, "0");
     return rpc("eth_call", [{ to: token.contract, data: data }, "latest"]).then(function (r) {
       var bal = uint(r);
-      if (token.min === BigInt(0)) return bal > BigInt(0);
+      if (bal === BigInt(0)) return false;
+      if (token.min === BigInt(0)) return true; // no minimum: any positive balance, no decimals needed
       return decimals(token.contract).then(function (d) { return bal >= token.min * (BigInt(10) ** d); });
     }).catch(function () { return false; });
   }
@@ -186,7 +201,8 @@
   function runsLeft(id) {
     if (!runsCache[id]) runsCache[id] = Promise.resolve().then(function () { return G.fetch(SCHEDULES + id); })
       .then(function (r) { if (!r.ok) throw new Error("HTTP " + r.status); return r.json(); })
-      .then(function (j) { var n = j && j.runs && Number(j.runs.remaining); return isFinite(n) && n >= 0 ? Math.floor(n) : null; })
+      // Only a whole number >= 0 counts; missing, null, strings, fractions and the rest are unknown.
+      .then(function (j) { var n = j && typeof j === "object" && j.runs && typeof j.runs === "object" ? j.runs.remaining : null; return typeof n === "number" && Number.isSafeInteger(n) && n >= 0 ? n : null; })
       .catch(function () { return null; });
     return runsCache[id];
   }
@@ -196,10 +212,31 @@
     root.__hidelistsNote = p;
     if (root.parentNode) root.parentNode.insertBefore(p, root.nextSibling);
   }
+  // A thread element found before sidenotes.js has set it up is masked (hidden) until it can be
+  // wrapped, so nothing unfiltered is drawn in between. Its prior "hidden" value is kept and put back
+  // on success, or after the bounded wait together with the unfiltered-thread line.
+  function mask(root) {
+    if (root.__hidelistsMask) return;
+    root.__hidelistsMask = { prior: root.hidden };
+    root.hidden = true;
+  }
+  function unmask(root) {
+    var m = root.__hidelistsMask;
+    if (!m) return;
+    root.__hidelistsMask = null;
+    root.hidden = m.prior;
+  }
+  function authorRemoved(all) {
+    var byId = {}, out = {};
+    all.forEach(function (n) { byId[n.id] = n; });
+    all.forEach(function (n) { if (n.kind === 2 && byId[n.parent] && byId[n.parent].author === n.author) out[n.parent] = 1; });
+    return out;
+  }
   function wrap(root) {
     var t = root.__sidenotes;
-    if (!t || t.__hidelists) return !!t;
-    if (!Array.isArray(t.notes) || typeof t.render !== "function") { noWayIn(root); return true; }
+    if (!t) return false;
+    if (t.__hidelists) { unmask(root); return true; }
+    if (!Array.isArray(t.notes) || typeof t.render !== "function") { unmask(root); noWayIn(root); return true; }
     var orig = t.render, answers = {}, pending = {};
     var box = el("div"); box.className = "hl-line";
     var counts = el("p"); box.appendChild(counts);
@@ -207,10 +244,13 @@
     var contract = sidenotesContract();
     t.__hidelists = true;
     t.render = function () {
-      var self = this, all = this.notes, need = 0;
+      var self = this, all = this.notes;
+      // A note its own author removed (kind 2 from the same author, as sidenotes.js reads it) is not
+      // drawn either way: it is neither checked nor counted, pending or settled.
+      var authorHid = authorRemoved(all);
       all.forEach(function (n) {
-        if (n.kind !== 0 || answers[n.id] || pending[n.id]) return;
-        need++; pending[n.id] = true;
+        if (n.kind !== 0 || authorHid[n.id] || answers[n.id] || pending[n.id]) return;
+        pending[n.id] = true;
         check(noteRef(contract, n.id), n.author, n.block).then(function (a) { answers[n.id] = a; }, function () {
           answers[n.id] = { action: "hide", reason: "waiting for review" };
         }).then(function () { delete pending[n.id]; if (!Object.keys(pending).length) self.render(); });
@@ -218,18 +258,15 @@
       // Only notes check() shows are drawn; likes and the author's own hides pass through.
       this.notes = all.filter(function (n) { return n.kind !== 0 || (answers[n.id] && answers[n.id].action === "show"); });
       try { orig.apply(this, arguments); } finally { this.notes = all; }
-      // Count only what the lists keep from view: a note its own author hid (kind 2 from the same
-      // author, as sidenotes.js reads it) is not drawn either way and is not counted.
-      var byId = {}, authorHid = {};
-      all.forEach(function (n) { byId[n.id] = n; });
-      all.forEach(function (n) { if (n.kind === 2 && byId[n.parent] && byId[n.parent].author === n.author) authorHid[n.parent] = 1; });
+      // Count only what the lists keep from view; author removals are left out.
       var shown = all.filter(function (n) { return n.kind === 0 && answers[n.id] && !authorHid[n.id]; }).map(function (n) { return answers[n.id]; });
-      var waiting = Object.keys(pending).length;
+      var waiting = all.filter(function (n) { return n.kind === 0 && pending[n.id] && !authorHid[n.id]; }).length;
       counts.textContent = line(shown) || (waiting ? "Checking " + waiting + (waiting === 1 ? " note" : " notes") + " against the lists." : "");
       if (!box.parentNode || box.parentNode !== root) root.insertBefore(box, this.paging && this.paging.parentNode === root ? this.paging : null);
       drawRuns(runs);
     };
     t.render();
+    unmask(root);
     return true;
   }
   function drawRuns(host) {
@@ -246,19 +283,72 @@
       });
     });
   }
-  function scan(tries) {
+  // Hook a thread element that sidenotes.js has not set up yet: sidenotes.js 1.1 runs
+  // "node.__sidenotes = new Thread(node)", and the constructor only draws an empty thread before it
+  // starts its (asynchronous) read. A setter on the element wraps the thread synchronously at that
+  // assignment, before any note can be drawn.
+  function hook(root) {
+    if (root.__sidenotes || root.__hidelistsHooked) return;
+    root.__hidelistsHooked = true;
+    try {
+      Object.defineProperty(root, "__sidenotes", {
+        configurable: true, enumerable: true,
+        get: function () { return undefined; },
+        set: function (v) {
+          Object.defineProperty(root, "__sidenotes", { value: v, writable: true, configurable: true, enumerable: true });
+          wrap(root);
+        },
+      });
+    } catch (e) { /* not hookable: the scan below still finds it */ }
+  }
+  // Wrap every ready thread now; hook and mask the rest.
+  function sweep() {
     var nodes = doc.querySelectorAll("[data-sidenotes]"), waiting = [];
-    for (var i = 0; i < nodes.length; i++) if (!wrap(nodes[i])) waiting.push(nodes[i]);
-    if (!waiting.length) return;
-    if (tries > 0) { setTimeout(function () { scan(tries - 1); }, 250); return; }
-    waiting.forEach(noWayIn);
+    for (var i = 0; i < nodes.length; i++) if (!wrap(nodes[i])) { hook(nodes[i]); mask(nodes[i]); waiting.push(nodes[i]); }
+    return waiting;
+  }
+  var scanning = false;
+  function scan(tries) {
+    var waiting = sweep();
+    if (!waiting.length) { scanning = false; return; }
+    if (tries > 0) { scanning = true; setTimeout(function () { scan(tries - 1); }, 250); return; }
+    scanning = false;
+    waiting.forEach(function (n) { unmask(n); noWayIn(n); });
+  }
+  function start() { if (!scanning) scan(20); }
+  // hidelists.js before sidenotes.js: sidenotes.js 1.1 assigns window.Sidenotes and then, in the
+  // same synchronous run, calls init() on every [data-sidenotes] element. Hooking that assignment
+  // installs the element setters first; Sidenotes.init() called later is hooked the same way.
+  function hookInit(sn) {
+    if (!sn || typeof sn.init !== "function" || sn.init.__hidelists) return;
+    var orig = sn.init;
+    sn.init = function () { sweep(); var r = orig.apply(this, arguments); start(); return r; };
+    sn.init.__hidelists = true;
+  }
+  function watchSidenotes() {
+    if (G.Sidenotes) { hookInit(G.Sidenotes); return; }
+    var held;
+    try {
+      Object.defineProperty(G, "Sidenotes", {
+        configurable: true, enumerable: true,
+        get: function () { return held; },
+        set: function (v) {
+          Object.defineProperty(G, "Sidenotes", { value: v, writable: true, configurable: true, enumerable: true });
+          held = v;
+          sweep();
+          hookInit(v);
+        },
+      });
+    } catch (e) { /* fall back to the scan */ }
   }
 
   var api = { version: VERSION, check: check, line: line, settings: settings };
   G.hidelists = api;
   if (doc && doc.querySelectorAll) {
-    var start = function () { scan(20); };
-    if (doc.readyState === "loading") doc.addEventListener("DOMContentLoaded", function () { setTimeout(start, 0); });
-    else setTimeout(start, 0);
+    watchSidenotes();
+    // Synchronously, while this script runs: no timer gap before the first wrap.
+    if (doc.readyState === "loading") {
+      if (doc.addEventListener) doc.addEventListener("DOMContentLoaded", start);
+    } else start();
   }
 })(globalThis);

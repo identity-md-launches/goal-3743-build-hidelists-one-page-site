@@ -45,7 +45,9 @@ class El {
     const i = ref ? this.childNodes.indexOf(ref) : -1;
     if (ref && i < 0) throw new Error("insertBefore: ref is not a child");
     if (i < 0) this.childNodes.push(c); else this.childNodes.splice(i, 0, c);
-    c.parentNode = this; return c;
+    c.parentNode = this;
+    if (this.ownerDocument.onInsert) this.ownerDocument.onInsert(this, c);
+    return c;
   }
   removeChild(c) { const i = this.childNodes.indexOf(c); if (i < 0) throw new Error("not a child"); this.childNodes.splice(i, 1); c.parentNode = null; return c; }
   remove() { if (this.parentNode) this.parentNode.removeChild(this); }
@@ -87,13 +89,15 @@ function logsOf(notes) {
   return { byBlock, last: blocks[blocks.length - 1] || 0 };
 }
 
-function makeNet({ notes, list, balances = {}, runs = {}, rpc1Down = false }) {
+function makeNet({ notes, list, balances = {}, runs = {}, rpc1Down = false, listDelay = false }) {
   const calls = [], methods = [];
+  let releaseList = () => {};
+  const listGate = listDelay ? new Promise((r) => { releaseList = r; }) : null;
   const thread = logsOf(notes);
   const json = (body, status = 200) => Promise.resolve({ ok: status < 400, status, json: async () => body });
   const fetch = (url, opts = {}) => {
     calls.push(String(url));
-    if (url === LIST_URL) return json(JSON.parse(JSON.stringify(list())));
+    if (url === LIST_URL) return listGate ? listGate.then(() => json(JSON.parse(JSON.stringify(list())))) : json(JSON.parse(JSON.stringify(list())));
     if (url.startsWith("https://api.imd.fun/schedules/")) {
       const id = url.slice("https://api.imd.fun/schedules/".length);
       return id in runs ? json({ id, runs: { remaining: runs[id] } }) : json({}, 404);
@@ -121,11 +125,12 @@ function makeNet({ notes, list, balances = {}, runs = {}, rpc1Down = false }) {
     }
     return Promise.reject(new Error("unexpected fetch " + url));
   };
-  return { fetch, calls, methods };
+  return { fetch, calls, methods, releaseList: () => releaseList() };
 }
 
 // A page: one thread div, sidenotes.js, then hidelists.js (both defer, in that order).
-function page({ hl = { "data-lists": LIST_URL }, net, hlFirst = false, extraThread = false }) {
+// manual: timers are queued, not run, until runTimers(); between(): called between the two scripts.
+function page({ hl = { "data-lists": LIST_URL }, net, hlFirst = false, extraThread = false, manual = false, between = null, rootHidden, lateHidden }) {
   const doc = { readyState: "complete", visibilityState: "visible" };
   doc.createElement = (t) => new El(String(t).toLowerCase(), doc);
   doc.createTextNode = (t) => { const n = new El("#text", doc); n._text = String(t); return n; };
@@ -135,23 +140,34 @@ function page({ hl = { "data-lists": LIST_URL }, net, hlFirst = false, extraThre
   doc.querySelector = (s) => doc.body.querySelector(s);
   doc.addEventListener = () => {};
   const root = doc.createElement("div"); root.setAttribute("data-sidenotes", TARGET); doc.body.appendChild(root);
+  if (rootHidden !== undefined) root.hidden = rootHidden;
+  // Every .sn-text inserted where it can be seen (connected, no hidden ancestor) is recorded.
+  const drawn = [];
+  doc.onInsert = (parent, c) => {
+    if (!parent.isConnected) return;
+    for (let n = parent; n; n = n.parentNode) if (n.hidden === true) return;
+    for (const x of [c, ...c.all()]) if (x.className && x.className.split(" ").includes("sn-text")) drawn.push(x.textContent);
+  };
   const hlTag = doc.createElement("script"); Object.assign(hlTag.attrs, { src: "hidelists.js", ...hl });
   // Timers run soon (hidelists' 250 ms retries, sidenotes' 400 ms estimate) and never hold the process.
   const fast = (f, ms) => { const t = setTimeout(f, Math.min(ms || 0, 5)); t.unref(); return t; };
-  const ctx = { fetch: net.fetch, document: doc, setTimeout: fast, clearTimeout, setInterval: () => 0, clearInterval: () => {},
+  const queue = [];
+  const queued = (f, ms) => { queue.push({ f, ms }); return queue.length; };
+  const runTimers = () => { const q = queue.splice(0); q.forEach((t) => t.f()); return q.length; };
+  const ctx = { fetch: net.fetch, document: doc, setTimeout: manual ? queued : fast, clearTimeout, setInterval: () => 0, clearInterval: () => {},
     TextEncoder, TextDecoder, console, addEventListener: () => {} };
   ctx.window = ctx; ctx.globalThis = ctx;
   vm.createContext(ctx);
   const runHl = () => { doc.currentScript = hlTag; vm.runInContext(HL, ctx, { filename: "hidelists.js" }); doc.currentScript = null; };
   const runSn = () => vm.runInContext(SN_JS, ctx, { filename: "sidenotes.js" });
   let late = null;
-  if (hlFirst) { runHl(); runSn(); } else { runSn(); }
-  if (extraThread) { late = doc.createElement("div"); late.setAttribute("data-sidenotes", "added-after-init"); doc.body.appendChild(late); }
+  if (hlFirst) { runHl(); if (between) between(root); runSn(); } else { runSn(); if (between) between(root); }
+  if (extraThread) { late = doc.createElement("div"); late.setAttribute("data-sidenotes", "added-after-init"); if (lateHidden !== undefined) late.hidden = lateHidden; doc.body.appendChild(late); }
   if (!hlFirst) runHl();
   const t = root.__sidenotes;
   const box = () => root.childNodes.find((n) => n.className === "hl-line");
   return until.page = {
-    doc, ctx, root, t, late, box,
+    doc, ctx, root, t, late, box, drawn, queue, runTimers,
     texts: () => t.list.querySelectorAll(".sn-text").map((p) => p.textContent),
     item: (text) => t.list.querySelectorAll(".sn-text").find((p) => p.textContent === text).parentNode,
     counts: () => box() && box().childNodes[0].textContent,
@@ -291,3 +307,72 @@ test("a list name or note text holding <img onerror> stays text; the only addres
   assert.deepEqual(urls, [LIST_URL, "https://api.imd.fun/schedules/" + SCHED, RPC2, RPC1].sort());
   onlyAllowed(net.calls, [SCHED]);
 });
+
+// ---- no flash: both script orders, fast RPC, delayed list, timers held back ----
+const flush = async (n = 20) => { for (let i = 0; i < n; i++) await new Promise((r) => setImmediate(r)); };
+const visible = (p) => (p.root.hidden === true ? [] : p.texts());
+function flashNotes() {
+  return [
+    { id: 1, block: 10, kind: 0, author: A, text: "first note" },
+    { id: 2, block: 20, kind: 0, author: B, text: "test note for hidelists: listed" },
+    { id: 3, block: 30, kind: 0, author: C, text: "removed by its author" },
+    { id: 4, block: 40, kind: 2, author: C, parent: 3 },
+    { id: 5, block: 50, kind: 0, author: D, text: "listed and removed by its author" },
+    { id: 6, block: 60, kind: 2, author: D, parent: 5 },
+    { id: 7, block: 70, kind: 1, author: E, parent: 1 },
+    { id: 8, block: 80, kind: 0, author: E, parent: 1, text: "a reply" },
+  ];
+}
+for (const hlFirst of [false, true]) {
+  test(`no listed or pending note is ever visible, ${hlFirst ? "hidelists.js first" : "sidenotes.js first"}; settled count omits author removals`, async () => {
+    const net = makeNet({ notes: flashNotes(), list: () => list(1000, [[2, "spam"], [5, "scam"]]), listDelay: true });
+    const seen = [];
+    const p = page({ net, hlFirst, manual: true, rootHidden: false, between: (root) => seen.push({ hidden: root.hidden, sn: !!root.__sidenotes }) });
+    // between the two scripts: hidelists first masks the bare element; sidenotes first leaves it alone
+    assert.deepEqual(seen, [hlFirst ? { hidden: true, sn: false } : { hidden: false, sn: true }]);
+    // synchronously after both scripts, before any timer or fetch: wrapped and visible as before
+    assert.equal(p.t.__hidelists, true, "wrapped synchronously");
+    assert.equal(p.root.hidden, false, "prior visibility restored");
+    assert.deepEqual(p.drawn, []);
+    // the RPC answers at once (microtasks only), the list is still on its way
+    await flush();
+    assert.ok(net.methods.includes("eth_getLogs") && p.t.notes.length === 8, "sidenotes read the thread");
+    assert.deepEqual(p.drawn, [], "nothing drawn while the list is pending");
+    assert.deepEqual(visible(p), []);
+    assert.equal(p.counts(), "Checking 3 notes against the lists.", "author removals are not counted as pending");
+    assert.equal(p.t.head.textContent, "No visible notes about " + TARGET + ".", "sidenotes' heading counts only what is drawn");
+    // the list arrives
+    net.releaseList(); await flush();
+    assert.deepEqual(visible(p), ["first note", "a reply"]);
+    assert.equal(p.counts(), "1 note hidden: spam", "author removal of a listed note is not counted");
+    assert.equal(p.t.head.textContent, "2 notes about " + TARGET);
+    // then every timer sidenotes or hidelists queued
+    for (let i = 0; i < 25 && p.queue.length; i++) { p.runTimers(); await flush(2); }
+    assert.equal(p.counts(), "1 note hidden: spam");
+    assert.ok(p.item("first note").childNodes.some((n) => n.textContent === "1 like"), "likes still counted");
+    assert.equal(p.item("a reply").parentNode.tagName, "ol", "reply nested under its shown parent");
+    for (const bad of ["test note for hidelists: listed", "removed by its author", "listed and removed by its author"]) assert.ok(!p.drawn.includes(bad), bad);
+    assert.equal(p.root.hidden, false);
+    onlyAllowed(net.calls);
+  });
+}
+
+for (const hlFirst of [false, true]) {
+  test(`missing hook, ${hlFirst ? "hidelists.js first" : "sidenotes.js first"}: the bare element is masked through the bounded wait, then restored with the warning`, async () => {
+    const notes = [{ id: 1, block: 10, kind: 0, author: A, text: "hello" }, { id: 2, block: 11, kind: 0, author: B, text: "spam" }];
+    const net = makeNet({ notes, list: () => list(1000, [[2, "spam"]]) });
+    const p = page({ net, hlFirst, manual: true, extraThread: true, lateHidden: false }); // false: its prior visibility
+    if (hlFirst) { assert.equal(p.late.hidden, false); p.runTimers(); } // added after the first sweep; the next scan finds it
+    assert.equal(p.queue.length, 1);
+    const seenHidden = [];
+    let rounds = 0;
+    while (p.queue.length && rounds < 30) { seenHidden.push(p.late.hidden); assert.equal(p.late.nextSibling, null, "no warning before the wait ends"); p.runTimers(); rounds++; }
+    assert.ok(seenHidden.length >= 15 && seenHidden.every((h) => h === true), "masked while waiting: " + JSON.stringify(seenHidden));
+    assert.equal(p.late.hidden, false, "prior visibility restored");
+    assert.equal(p.late.nextSibling.textContent, NO_WAY_IN);
+    await flush();
+    assert.equal(p.counts(), "1 note hidden: spam");
+    assert.deepEqual(p.texts(), ["hello"]);
+    assert.ok(!p.drawn.includes("spam"));
+  });
+}
